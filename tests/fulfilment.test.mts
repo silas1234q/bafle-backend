@@ -177,7 +177,11 @@ async function makeProduct(sellerId: string, retailValue: number) {
       title: `Fulfil ${tag}`,
       slug: `fulfil-${tag}-${randomBytes(3).toString("hex")}`,
       description: "Fulfilment suite product.",
-      category: "tech",
+      category: "other",
+      // Every makeProduct call in this suite goes on to be raffled, and
+      // createRaffle now refuses a DIRECT listing — the two kinds are
+      // exclusive. The direct-sale scenarios build their own products.
+      kind: "RAFFLE",
       retailValue,
       status: "ACTIVE",
     },

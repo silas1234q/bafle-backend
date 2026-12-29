@@ -146,7 +146,10 @@ async function makeProduct(sellerId: string, retailValue: number) {
       title: `Test item ${tag}`,
       slug: `test-item-${tag}-${randomBytes(3).toString("hex")}`,
       description: "A test product for the raffle suite.",
-      category: "tech",
+      category: "other",
+      // Direct sale and raffle are exclusive now, so a product this suite
+      // intends to raffle has to say so — createRaffle refuses a DIRECT one.
+      kind: "RAFFLE",
       retailValue,
       status: "ACTIVE",
     },

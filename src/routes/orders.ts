@@ -47,7 +47,14 @@ ordersRouter.get("/", async (req, res) => {
   const user = localUser(req);
 
   const orders = await prisma.order.findMany({
-    where: { OR: [{ winnerUserId: user.id }, { sellerId: user.id }] },
+    where: {
+      OR: [{ winnerUserId: user.id }, { sellerId: user.id }],
+      // Unpaid cart holds are not orders yet. A buyer mid-checkout does not
+      // need a row here claiming they bought something, and a seller certainly
+      // does not need one telling them to ship it. The one place a hold is
+      // worth showing is /paid, which looks it up by reference.
+      status: { not: "PENDING_PAYMENT" },
+    },
     select: {
       ...ORDER_FIELDS,
       product: { select: { id: true, title: true, slug: true } },

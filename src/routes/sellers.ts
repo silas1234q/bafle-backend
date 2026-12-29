@@ -10,6 +10,7 @@ import {
   onboardPayoutDestination,
   SellerOnboardingError,
 } from "../services/sellers.js";
+import { sellerStats } from "../services/sellerStats.js";
 
 /**
  * The seller's own payout setup.
@@ -94,4 +95,15 @@ sellersRouter.put("/payouts", payoutSetupLimiter, async (req, res) => {
     }
     throw error;
   }
+});
+
+/**
+ * The seller dashboard's numbers.
+ *
+ * Scoped to the caller by construction — there is no id in the path and
+ * nothing reads one from the body, so a seller cannot ask about anyone else.
+ * That is why this belongs on this router rather than under /products.
+ */
+sellersRouter.get("/stats", async (req, res) => {
+  res.json(await sellerStats(localUser(req).id));
 });

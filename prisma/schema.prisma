@@ -153,6 +153,18 @@ model Address {
 // Catalogue
 // ---------------------------------------------------------------------------
 
+/// What a listing is for. Exclusive: a listing is sold outright or raffled,
+/// never both.
+///
+/// `price` alone cannot express this. A null price already means "a row that
+/// predates direct sales", so overloading it with "this one is a raffle" would
+/// make the two indistinguishable — and `GET /products` filters on exactly
+/// that column.
+enum ProductKind {
+  DIRECT
+  RAFFLE
+}
+
 enum ProductStatus {
   DRAFT
   PENDING_REVIEW
@@ -177,19 +189,51 @@ model Product {
   description String
   category    String
   condition   ProductCondition @default(NEW)
+  kind        ProductKind      @default(DIRECT)
+
+  /// The variant axes, in order: [] | ["Size"] | ["Size", "Colour"].
+  ///
+  /// Empty means the listing has no variants and the Product row is itself the
+  /// one sellable unit — see `sellableUnits` in services/cart.ts, which is the
+  /// only place allowed to branch on that.
+  optionNames String[] @default([])
 
   // Seller's stated retail value, in pesewas. Used to sanity-check that
-  // ticketPrice * totalTickets is not wildly above market.
+  // ticketPrice * totalTickets is not wildly above market. Still required, so
+  // `price` can be the only number a seller is actually asked for — the route
+  // copies price into here when no separate worth is supplied.
   retailValue Int
+
+  // What the item sells for outright, in pesewas. Null means this listing is
+  // not for direct sale — which is every row that predates direct sales, and
+  // which is what `GET /products` filters on.
+  price Int?
+
+  // Units offered and units paid for. `stockSold` is a display/guard counter
+  // maintained inside the confirmation transaction, exactly the role
+  // Raffle.ticketsSold plays: the real guard against overselling is the
+  // availability re-check under `FOR UPDATE` in services/cart.ts.
+  // With variants these are the SUM of the variant rows — and that is an
+  // invariant, not a cache. `ProductVariant_rollup`, a deferred constraint
+  // trigger in the variants migration, refuses any COMMIT where it has
+  // drifted; same mechanism as `LedgerEntry_balanced` in the init migration
+  // and for the same reason.
+  //
+  // Keeping the sum here is what lets `availabilityByProduct` stay one query
+  // for fifty cards instead of a per-card variant rollup.
+  stock     Int @default(1)
+  stockSold Int @default(0)
 
   status           ProductStatus @default(DRAFT)
   moderationNotes  String?
   reviewedByUserId String?
   reviewedAt       DateTime?
 
-  images  ProductImage[]
-  raffles Raffle[]
-  orders  Order[]
+  images     ProductImage[]
+  variants   ProductVariant[]
+  raffles    Raffle[]
+  orders     Order[]
+  orderItems OrderItem[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -210,6 +254,46 @@ model ProductImage {
   createdAt DateTime @default(now())
 
   @@unique([productId, position])
+}
+
+/// One sellable combination of a listing's options, with its own stock.
+///
+/// Optional: a listing with `optionNames: []` has no variant rows at all and
+/// sells from Product.stock directly. Everything downstream goes through
+/// `sellableUnits` so neither shape needs a branch at the call site.
+model ProductVariant {
+  id        String  @id @default(uuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  /// Values for the parent listing's `optionNames`, same order: ["42", "White"].
+  ///
+  /// Unique per product, but that index is HAND-WRITTEN in the migration:
+  /// Prisma cannot put a scalar list in `@@unique`, the same gap that keeps
+  /// `Raffle_one_live_per_product` in SQL. Two variants with the same values
+  /// would be indistinguishable to a buyer and would split the stock between
+  /// them.
+  optionValues String[]
+
+  /// Render order for the swatch grid. Deliberately not `createdAt`: a nested
+  /// createMany gives every row the same timestamp, so ordering on it is a
+  /// coin toss and the swatches reshuffle between renders.
+  position Int @default(0)
+
+  /// Pesewas. NULL inherits Product.price — most listings charge the same for
+  /// every size, and a required column would mean rewriting twenty rows to
+  /// change one price.
+  priceMinor Int?
+
+  stock     Int @default(0)
+  stockSold Int @default(0)
+
+  orderItems OrderItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +418,8 @@ model Payment {
 
   amount   Int // pesewas, total for the whole basket
   currency String @default("GHS")
-  quantity Int // tickets purchased
+  // Units bought: tickets for a raffle payment, total items for a cart.
+  quantity Int
 
   status  PaymentStatus @default(PENDING)
   channel String?
@@ -363,6 +448,8 @@ model Payment {
   tickets       Ticket[]
   refunds       Refund[]
   ledgerEntries LedgerEntry[]
+  // One cart payment settles one order per seller, so this is a list.
+  orders        Order[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -453,6 +540,10 @@ model Draw {
 // ---------------------------------------------------------------------------
 
 enum OrderStatus {
+  // A cart hold: the order and its items exist, nobody has paid yet, and it is
+  // holding stock until `reservationExpiresAt`. Only direct sales use this —
+  // a raffle order is created by the draw, after the money is already in.
+  PENDING_PAYMENT
   AWAITING_ADDRESS
   AWAITING_SHIPMENT
   SHIPPED
@@ -463,19 +554,68 @@ enum OrderStatus {
   CANCELLED
 }
 
+/// One shipment from one seller to one buyer.
+///
+/// Two kinds of order live in this table and the difference is `raffleId`:
+///
+/// - a RAFFLE order has `raffleId` and `productId` set and no `items`. It is
+///   created by `executeDraw` once a winner exists.
+/// - a DIRECT order has `paymentId`, `subtotalMinor` and `items`, and no
+///   raffle. A cart spanning three sellers produces three of these against one
+///   Payment, so each seller ships their own parcel and gets their own payout.
+///
+/// `winnerUserId` means "the buyer" for a direct order. The name is raffle-era
+/// and is deliberately NOT renamed: it carries two named relations, an index
+/// and every ownership check in services/orders.ts, and renaming it changes no
+/// behaviour.
 model Order {
-  id       String @id @default(uuid())
-  raffleId String @unique
-  raffle   Raffle @relation(fields: [raffleId], references: [id])
+  id String @id @default(uuid())
 
-  productId    String
-  product      Product @relation(fields: [productId], references: [id])
+  // Nullable for a direct sale. The unique index is kept as a plain unique
+  // rather than made partial, because Postgres unique indexes are NULLS
+  // DISTINCT by default: any number of raffle-less orders coexist while a
+  // raffle still gets at most one order. Same property Job.dedupeKey relies
+  // on, and the opposite of Account (type, userId) — do not make them match.
+  //
+  // onDelete is pinned to Restrict. Prisma defaults an OPTIONAL relation to
+  // SetNull, and these two only became optional so a direct order could exist
+  // without a raffle — not so a delete could quietly detach an order from the
+  // raffle it was drawn from. Silent detachment is corruption of a sale's
+  // history; a refused delete is a visible problem.
+  raffleId String? @unique
+  raffle   Raffle? @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+
+  // Set for a raffle order. A direct order carries `items` instead, which is
+  // what lets one order hold several products from the same seller.
+  productId    String?
+  product      Product? @relation(fields: [productId], references: [id], onDelete: Restrict)
   winnerUserId String
-  winner       User    @relation("OrderWinner", fields: [winnerUserId], references: [id])
+  winner       User     @relation("OrderWinner", fields: [winnerUserId], references: [id])
   sellerId     String
-  seller       User    @relation("OrderSeller", fields: [sellerId], references: [id])
+  seller       User     @relation("OrderSeller", fields: [sellerId], references: [id])
+
+  // The cart payment this order was bought in. Null for a raffle order, whose
+  // money arrives as many ticket payments against the raffle.
+  paymentId String?
+  payment   Payment? @relation(fields: [paymentId], references: [id])
 
   status OrderStatus @default(AWAITING_ADDRESS)
+
+  // This order's share of the cart, fixed at reservation from the item lines.
+  // `releaseEscrow` reads this instead of aggregating payments by raffle —
+  // one payment funds several orders, so the payment total is not this order's
+  // escrow.
+  subtotalMinor Int?
+
+  // Fee withheld on payout, snapshotted at creation from PLATFORM_FEE_BPS. A
+  // raffle order uses `raffle.platformFeeBps` instead.
+  platformFeeBps Int @default(0)
+
+  // When an unpaid cart hold gives up its stock. Null once paid, and null for
+  // a raffle order.
+  reservationExpiresAt DateTime?
+
+  items OrderItem[]
 
   addressId String?
   address   Address? @relation(fields: [addressId], references: [id])
@@ -512,6 +652,47 @@ model Order {
   @@index([status, autoReleaseAt])
   @@index([sellerId, status])
   @@index([winnerUserId, status])
+  // Drives the lapsed-cart-hold sweep.
+  @@index([status, reservationExpiresAt])
+}
+
+/// One line of a direct-sale order.
+///
+/// The title and unit price are SNAPSHOTS, taken at reservation. That is the
+/// whole point of this table: the order records what the buyer actually bought
+/// and what they actually paid, so a seller editing the listing afterwards
+/// cannot change either. It is also why a direct sale does not freeze editing
+/// the way a paid raffle ticket does — see services/products.ts.
+model OrderItem {
+  id      String @id @default(uuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+
+  /// Null for a listing with no variants. Restrict, not Cascade: an order line
+  /// is the record of what somebody bought, and deleting the variant must not
+  /// erase it — services/products.ts refuses to delete a variant that has sold.
+  variantId String?
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Restrict)
+
+  /// Carries the combination too ("Nike Air Max — 42 / White"), folded in by
+  /// `variantLabel` at reservation. That is why every notification, email and
+  /// payout subject needed no change for variants.
+  titleSnapshot  String
+  unitPriceMinor Int
+  quantity       Int
+  // Stored rather than derived, so a line total can be read without trusting
+  // the arithmetic to be redone the same way. A CHECK keeps it honest.
+  lineTotalMinor Int
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+  @@index([productId])
+  // heldUnits groups by this to work out what a live checkout is holding.
+  @@index([variantId])
 }
 
 enum PayoutStatus {
@@ -596,9 +777,14 @@ model Dispute {
 
 enum AccountType {
   PLATFORM_CASH // asset: funds in our balance with the payment provider
-  TICKET_ESCROW // liability: ticket money held for undecided raffles
+  // Liability: buyers' money we are holding. Named in the raffle era, when
+  // tickets were the only thing anyone could buy; it now also holds the money
+  // for a direct sale awaiting delivery. The name is kept deliberately —
+  // renaming an AccountType with real rows behind it buys nothing, and the
+  // account's job ("money held that is not ours") is identical either way.
+  TICKET_ESCROW
   SELLER_PAYABLE // liability: owed to a seller after confirmation
-  BUYER_REFUND_PAYABLE // liability: owed back to ticket buyers
+  BUYER_REFUND_PAYABLE // liability: owed back to buyers
   PLATFORM_REVENUE // income: our fee
   PSP_FEES // expense: payment provider charges
 }
@@ -623,6 +809,7 @@ model Account {
 
 enum LedgerTransactionType {
   TICKET_PURCHASE
+  ITEM_PURCHASE // a direct sale: cash in, escrow out, same shape as a ticket
   TICKET_REFUND
   PAYOUT_ACCRUAL // escrow -> seller payable + platform revenue
   SELLER_PAYOUT

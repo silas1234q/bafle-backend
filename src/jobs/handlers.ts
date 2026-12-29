@@ -15,6 +15,7 @@ import {
   NOTIFICATION_JOB_TYPE,
   sendNotification,
 } from "../services/notifications.js";
+import { releaseExpiredCartHolds } from "../services/cart.js";
 import { releaseExpiredReservations } from "../services/tickets.js";
 import { enqueueJob } from "./queue.js";
 
@@ -199,6 +200,7 @@ export const JOB_HANDLERS: Record<string, JobHandler> = {
 
 export interface SweepResult {
   reservationsReleased: number;
+  cartHoldsReleased: number;
   rafflesExpired: number;
   drawJobsQueued: number;
   refundJobsQueued: number;
@@ -212,9 +214,15 @@ export interface SweepResult {
  * Finds work and queues it. Cheap, idempotent, and safe to run on every tick.
  */
 export async function runSweeps(limit = 25): Promise<SweepResult> {
-  // Done inline: it is a single bounded delete, and nothing downstream depends
-  // on it having its own retry.
+  // Both done inline: each is a single bounded statement, and nothing
+  // downstream depends on either having its own retry.
+  //
+  // Belt-and-braces rather than load-bearing, for both kinds of hold:
+  // `reserveTickets` clears its own raffle's lapsed reservations and
+  // `startCartCheckout` clears its own products' lapsed holds, so availability
+  // self-heals on the next checkout even with no cron running at all.
   const reservationsReleased = await releaseExpiredReservations();
+  const cartHoldsReleased = await releaseExpiredCartHolds();
 
   // Draws whose scheduled moment has arrived. The sellout already enqueued a
   // `raffle.draw` job, so this is purely the safety net: without it, a job
@@ -329,6 +337,7 @@ export async function runSweeps(limit = 25): Promise<SweepResult> {
 
   return {
     reservationsReleased,
+    cartHoldsReleased,
     rafflesExpired: expired.length,
     drawJobsQueued,
     refundJobsQueued,

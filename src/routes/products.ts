@@ -3,10 +3,13 @@ import { z } from "zod";
 
 import { isOwnCloudinaryUrl } from "../images/cloudinary.js";
 import { param } from "../lib/http.js";
+import { CATEGORIES, CATEGORY_SLUGS } from "../lib/categories.js";
+import { availabilityByVariant } from "../services/variants.js";
 import { newReference } from "../lib/reference.js";
 import { localUser, requireRole, requireUser } from "../middleware/auth.js";
 import { contentLimiter } from "../middleware/rateLimit.js";
 import { prisma } from "../lib/prisma.js";
+import { availabilityByProduct, SETTLED_ORDER_STATES } from "../services/cart.js";
 import {
   archiveProduct,
   ProductMutationError,
@@ -15,28 +18,154 @@ import {
 
 export const productsRouter = Router();
 
-const createProductSchema = z.object({
-  title: z.string().trim().min(3).max(140),
-  description: z.string().trim().min(10).max(5_000),
-  category: z.string().trim().min(2).max(60),
-  condition: z.enum(["NEW", "REFURBISHED", "USED"]).default("NEW"),
-  /** Pesewas. Integer by contract, same as every other amount. */
-  retailValue: z.int().positive().max(2_147_483_647),
-  images: z
-    .array(
-      z.object({
-        // Not just "a valid URL". An arbitrary host here would let a seller
-        // point a listing at a tracking pixel that deanonymises viewers, or
-        // swap the image for something else after moderation approved it.
-        url: z
-          .url()
-          .refine(isOwnCloudinaryUrl, "Image URLs must be uploads in our own Cloudinary account"),
-        alt: z.string().trim().max(200).optional(),
-      }),
-    )
-    .max(10)
-    .default([]),
+/** Max combinations one listing may define. A bound, not a business rule. */
+const MAX_VARIANTS = 50;
+
+const variantSchema = z.object({
+  optionValues: z.array(z.string().trim().min(1).max(60)).min(1).max(2),
+  /** Pesewas. Null or absent inherits the listing price. */
+  priceMinor: z.int().positive().max(2_147_483_647).nullish(),
+  /** Zero is legal: taking one colour off the shelf must not delete it. */
+  stock: z.int().min(0).max(10_000),
 });
+
+/**
+ * The listing fields, with no cross-field rules attached.
+ *
+ * Separate from `createProductSchema` because Zod refuses `.partial()` on a
+ * schema that carries a refinement — and `updateProductSchema` below is this
+ * object partialled. Attaching the superRefine directly to it throws at
+ * module load, which takes the whole API down rather than failing one route.
+ */
+const productFields = z
+  .object({
+    title: z.string().trim().min(3).max(140),
+    description: z.string().trim().min(10).max(5_000),
+    /**
+     * A slug from lib/categories.ts, not free text. It used to be
+     * `z.string().min(2).max(60)`, which meant `GET /products?category=`
+     * filtered on whatever the browser happened to submit.
+     */
+    category: z.enum(CATEGORY_SLUGS),
+    condition: z.enum(["NEW", "REFURBISHED", "USED"]).default("NEW"),
+    /**
+     * Direct sale or raffle, and exclusive. A RAFFLE listing carries no price
+     * and no stock; the raffle itself is created against it afterwards.
+     */
+    kind: z.enum(["DIRECT", "RAFFLE"]).default("DIRECT"),
+    /**
+     * Pesewas. Required for DIRECT, refused for RAFFLE — see the superRefine.
+     * Optional here rather than in the branch because `updateProductSchema`
+     * is this schema partialled, and a discriminated union does not partial.
+     */
+    price: z.int().positive().max(2_147_483_647).optional(),
+    retailValue: z.int().positive().max(2_147_483_647).optional(),
+    /** Units offered. Ignored when variants carry their own. */
+    stock: z.int().min(0).max(10_000).optional(),
+    optionNames: z.array(z.string().trim().min(1).max(40)).max(2).optional(),
+    variants: z.array(variantSchema).max(MAX_VARIANTS).optional(),
+    images: z
+      .array(
+        z.object({
+          // Not just "a valid URL". An arbitrary host here would let a seller
+          // point a listing at a tracking pixel that deanonymises viewers, or
+          // swap the image for something else after moderation approved it.
+          url: z
+            .url()
+            .refine(isOwnCloudinaryUrl, "Image URLs must be uploads in our own Cloudinary account"),
+          alt: z.string().trim().max(200).optional(),
+        }),
+      )
+      .max(10)
+      .default([]),
+  });
+
+/**
+ * Everything the rollup trigger would otherwise reject as a 500 at COMMIT.
+ * Catching it at the edge turns each one into a message naming the field.
+ */
+const crossFieldRules = (
+  body: {
+    kind?: "DIRECT" | "RAFFLE";
+    price?: number | undefined;
+    retailValue?: number | undefined;
+    optionNames?: string[] | undefined;
+    variants?: Array<{ optionValues: string[] }> | undefined;
+  },
+  ctx: z.RefinementCtx,
+) => {
+    const axes = body.optionNames ?? [];
+    const variants = body.variants ?? [];
+
+    if (body.kind === "RAFFLE") {
+      if (body.price !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["price"],
+          message: "A raffle listing has no outright price",
+        });
+      }
+      if (variants.length > 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["variants"],
+          // One winner receives one item, so which combination they get would
+          // be undecidable.
+          message: "A raffle listing cannot have options",
+        });
+      }
+      if (body.retailValue === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["retailValue"],
+          message: "A raffle listing needs the item's value, for the pricing floor",
+        });
+      }
+    } else if (body.price === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["price"],
+        message: "A listing for sale needs a price",
+      });
+    }
+
+    if (axes.length === 0 && variants.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["optionNames"],
+        message: "Name the options before listing their combinations",
+      });
+    }
+    if (axes.length > 0 && variants.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["variants"],
+        message: "Add at least one combination, or remove the options",
+      });
+    }
+
+    const seen = new Set<string>();
+    for (const [index, variant] of variants.entries()) {
+      if (variant.optionValues.length !== axes.length) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["variants", index, "optionValues"],
+          message: `Give one value for each of the ${axes.length} options`,
+        });
+      }
+      const key = variant.optionValues.join("\u0000");
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["variants", index, "optionValues"],
+          message: "That combination is listed twice",
+        });
+      }
+      seen.add(key);
+    }
+};
+
+const createProductSchema = productFields.superRefine(crossFieldRules);
 
 /** Public listing shape. Never exposes moderation notes or reviewer ids. */
 const publicProductFields = {
@@ -47,10 +176,37 @@ const publicProductFields = {
   description: true,
   category: true,
   condition: true,
+  kind: true,
+  optionNames: true,
   retailValue: true,
+  price: true,
+  stock: true,
+  stockSold: true,
   status: true,
   createdAt: true,
-  images: { select: { url: true, alt: true, position: true } },
+  // Ordered, because position 0 is the seller's chosen cover and every card in
+  // the UI shows images[0]. Unordered, Postgres is free to hand back any row
+  // first and the cover silently becomes whichever photo it felt like.
+  images: {
+    select: { url: true, alt: true, position: true },
+    orderBy: { position: "asc" },
+  },
+  // Ordered for the same reason the images are: unordered, Postgres is free
+  // to hand swatches back in any order and the grid reshuffles between
+  // renders. On `position` and not `createdAt` because a nested createMany
+  // gives every row the same timestamp.
+  variants: {
+    select: {
+      id: true,
+      optionValues: true,
+      priceMinor: true,
+      stock: true,
+      stockSold: true,
+      position: true,
+    },
+    orderBy: { position: "asc" },
+  },
+  seller: { select: { username: true } },
 } as const;
 
 function toSlug(title: string): string {
@@ -67,17 +223,88 @@ function toSlug(title: string): string {
   return `${stem || "item"}-${newReference("prod").split("-")[1]?.slice(0, 8) ?? "x"}`;
 }
 
+/**
+ * Resolves each variant's live availability and its effective price.
+ *
+ * Done here rather than in the client so nothing downstream has to know that
+ * `priceMinor` is an override — a caller reading `variants[].priceMinor`
+ * always gets the real number.
+ */
+async function withVariantAvailability<
+  T extends {
+    price: number | null;
+    variants: Array<{
+      id: string;
+      stock: number;
+      stockSold: number;
+      priceMinor: number | null;
+    }>;
+  },
+>(product: T) {
+  const available = await availabilityByVariant(product.variants);
+
+  return {
+    ...product,
+    variants: product.variants.map((variant) => ({
+      ...variant,
+      priceMinor: variant.priceMinor ?? product.price,
+      available: available.get(variant.id) ?? 0,
+    })),
+  };
+}
+
+/**
+ * The categories a listing may be filed under.
+ *
+ * Public and unauthenticated: the shop's filter needs this as much as the
+ * seller's form does, and one source beats the frontend keeping a copy in
+ * step by hand.
+ *
+ * MUST stay above `/:id`, for the same reason `/mine` does — Express would
+ * otherwise match "categories" as a product id.
+ */
+productsRouter.get("/categories", (_req, res) => {
+  res.json({ categories: CATEGORIES });
+});
+
+/**
+ * The shop.
+ *
+ * Only ACTIVE listings with a price, and by default only ones a shopper can
+ * actually buy. A sold-out card on a shelf reads as stock somebody can have,
+ * and finding out otherwise on the next tap is worse than never showing it —
+ * the same reasoning that keeps closed raffles off the catalogue.
+ *
+ * `includeSoldOut=true` exists for a seller looking at their own listing.
+ */
 productsRouter.get("/", async (req, res) => {
   const category = typeof req.query.category === "string" ? req.query.category : undefined;
+  const includeSoldOut = req.query.includeSoldOut === "true";
 
   const products = await prisma.product.findMany({
-    where: { status: "ACTIVE", ...(category ? { category } : {}) },
+    where: {
+      status: "ACTIVE",
+      // A listing with no price is raffle-only and has no "buy" to offer.
+      price: { not: null },
+      ...(category ? { category } : {}),
+    },
     select: publicProductFields,
     orderBy: { createdAt: "desc" },
     take: 50,
   });
 
-  res.json(products);
+  const available = await availabilityByProduct(products);
+
+  const withAvailability = products.map((product) => ({
+    ...product,
+    available: available.get(product.id) ?? 0,
+  }));
+
+  res.json(
+    includeSoldOut
+      ? withAvailability
+      : withAvailability.filter((product) => product.available > 0),
+  );
 });
 
 /**
@@ -133,26 +360,67 @@ productsRouter.get("/mine", requireUser, async (req, res) => {
         // every raffle and refuses with a message that says why.
         take: 10,
       },
+      // Direct-sale orders that still owe somebody a delivery or a refund.
+      // `/sell` derives its Delete freeze from this count rather than
+      // guessing: `assertWithdrawable` refuses on exactly this condition, and
+      // a page that offers a button the API then refuses is worse than one
+      // that explains why it cannot.
+      _count: {
+        select: {
+          orderItems: {
+            where: { order: { status: { notIn: [...SETTLED_ORDER_STATES] } } },
+          },
+        },
+      },
     },
     orderBy: { createdAt: "desc" },
     take: 100,
   });
 
-  res.json(products);
+  const available = await availabilityByProduct(products);
+
+  res.json(
+    await Promise.all(
+      products.map(async ({ _count, ...product }) => ({
+        ...(await withVariantAvailability(product)),
+        available: available.get(product.id) ?? 0,
+        unsettledOrders: _count.orderItems,
+      })),
+    ),
+  );
 });
 
+/**
+ * One listing, by id OR by slug.
+ *
+ * Both, because the public product URL is `/products/<slug>` — a readable,
+ * shareable link — while everything internal holds ids. Two lookups rather
+ * than a route per key, so a link built either way resolves.
+ */
 productsRouter.get("/:id", async (req, res) => {
-  const product = await prisma.product.findUnique({
-    where: { id: param(req, "id") },
-    select: publicProductFields,
-  });
+  const key = param(req, "id");
+
+  const product =
+    (await prisma.product.findUnique({
+      where: { id: key },
+      select: publicProductFields,
+    })) ??
+    (await prisma.product.findUnique({
+      where: { slug: key },
+      select: publicProductFields,
+    }));
 
   if (!product) {
     res.status(404).json({ error: "Product not found" });
     return;
   }
 
-  res.json(product);
+  const available = await availabilityByProduct([product]);
+
+  res.json({
+    ...(await withVariantAvailability(product)),
+    available: available.get(product.id) ?? 0,
+  });
 });
 
 productsRouter.post("/", requireUser, contentLimiter, async (req, res) => {
@@ -165,6 +433,20 @@ productsRouter.post("/", requireUser, contentLimiter, async (req, res) => {
   const user = localUser(req);
   const input = parsed.data;
 
+  const variants = input.variants ?? [];
+  const optionNames = input.optionNames ?? [];
+
+  // With variants the parent's stock is their SUM, and that is an invariant
+  // the database enforces at COMMIT (ProductVariant_rollup). Writing the
+  // parent and its variants as ONE nested create is what lets the trigger see
+  // a consistent picture — two separate top-level calls would be two
+  // transactions, and the first would be rejected for declaring axes with no
+  // variants yet.
+  const stock =
+    variants.length > 0
+      ? variants.reduce((sum, variant) => sum + variant.stock, 0)
+      : (input.stock ?? 1);
+
   const product = await prisma.product.create({
     data: {
       sellerId: user.id,
@@ -173,13 +455,31 @@ productsRouter.post("/", requireUser, contentLimiter, async (req, res) => {
       description: input.description,
       category: input.category,
       condition: input.condition,
-      retailValue: input.retailValue,
+      kind: input.kind,
+      // Null for a raffle listing, which is also what keeps it out of
+      // `GET /products` — that filters on `price: { not: null }`.
+      price: input.price ?? null,
+      stock: input.kind === "RAFFLE" ? 1 : stock,
+      optionNames,
+      // Defaulted from the price when the seller was not asked separately.
+      // Keeps the non-null column satisfied without putting a second money
+      // field in front of them; see the schema note on this field.
+      // A raffle listing has no price, so the schema requires it instead.
+      retailValue: input.retailValue ?? input.price ?? 0,
       status: "DRAFT",
       images: {
         create: input.images.map((image, index) => ({
           url: image.url,
           alt: image.alt ?? null,
           position: index,
+        })),
+      },
+      variants: {
+        create: variants.map((variant, index) => ({
+          optionValues: variant.optionValues,
+          position: index,
+          priceMinor: variant.priceMinor ?? null,
+          stock: variant.stock,
         })),
       },
     },
@@ -234,7 +534,17 @@ productsRouter.post("/:id/publish", requireUser, async (req, res) => {
  * Every field optional — this is a PATCH, and the seller's form may only have
  * touched the title. `images`, when present, replaces the whole gallery.
  */
-const updateProductSchema = createProductSchema.partial().refine(
+const updateProductSchema = productFields
+  .partial()
+  .superRefine((body, ctx) => {
+    // Only the rules that still make sense for a partial body. `kind` is
+    // absent on an edit (a listing cannot change kind), so the
+    // price-required branch would fire on every PATCH.
+    if (body.optionNames !== undefined || body.variants !== undefined) {
+      crossFieldRules({ kind: "DIRECT", ...body }, ctx);
+    }
+  })
+  .refine(
   (body) => Object.keys(body).length > 0,
   "Nothing to update",
 );
@@ -245,6 +555,10 @@ const MUTATION_STATUS: Record<ProductMutationError["code"], number> = {
   SALE_IN_PROGRESS: 409,
   CHECKOUT_IN_PROGRESS: 409,
   BREAKS_PRICING_FLOOR: 409,
+  STOCK_BELOW_SOLD: 409,
+  STOCK_IS_DERIVED: 409,
+  HAS_SALES_WITHOUT_VARIANTS: 409,
+  VARIANT_IN_USE: 409,
 };
 
 /**

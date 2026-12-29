@@ -13,11 +13,17 @@ import type { Order } from "../generated/prisma/client.js";
 /**
  * Fulfilment.
  *
- * The flow is deliberately asymmetric: the WINNER mints the delivery code and
+ * The flow is deliberately asymmetric: the BUYER mints the delivery code and
  * the SELLER redeems it. That ordering is what makes redemption meaningful —
- * the seller can only produce a valid code if the winner handed it over, which
+ * the seller can only produce a valid code if the buyer handed it over, which
  * they would only do with the goods in front of them. A seller-generated code
  * would prove nothing.
+ *
+ * This path is shared by both kinds of order and does not care which it is
+ * handling. `Order.winnerUserId` means "the buyer" throughout; the name is
+ * raffle-era and is deliberately not renamed, because it carries two named
+ * relations, an index and every ownership check below, and renaming it would
+ * change no behaviour at all. Read it as "the person receiving the item".
  */
 
 /**
@@ -50,9 +56,12 @@ export const ORDER_FIELDS = {
   id: true,
   raffleId: true,
   productId: true,
+  paymentId: true,
   winnerUserId: true,
   sellerId: true,
   status: true,
+  subtotalMinor: true,
+  reservationExpiresAt: true,
   addressId: true,
   courier: true,
   trackingNumber: true,
@@ -65,7 +74,52 @@ export const ORDER_FIELDS = {
   netAmount: true,
   createdAt: true,
   updatedAt: true,
+  // What was bought, at the price it was bought for. Empty for a raffle order,
+  // which carries a single `product` instead.
+  items: {
+    select: {
+      id: true,
+      productId: true,
+      // Only so the order page can link back to the right swatch. The
+      // combination itself is already inside titleSnapshot.
+      variantId: true,
+      titleSnapshot: true,
+      unitPriceMinor: true,
+      quantity: true,
+      lineTotalMinor: true,
+    },
+  },
 } as const;
+
+/**
+ * Enough of an order to name it in an email, for either kind.
+ *
+ * Use with `orderTitle` below. Both exist because every notification about an
+ * order needs one human-readable subject line, and where that string lives
+ * depends on the kind: a raffle order points at the live Product row, a direct
+ * order carries its own snapshots. Reaching for `order.product.title` is what
+ * breaks the moment a direct order has no product.
+ */
+export const ORDER_TITLE_SELECT = {
+  product: { select: { title: true } },
+  items: { select: { titleSnapshot: true, quantity: true } },
+} as const;
+
+interface OrderTitleSource {
+  product: { title: string } | null;
+  items: Array<{ titleSnapshot: string; quantity: number }>;
+}
+
+/** A human name for what an order is for. Never throws, never empty. */
+export function orderTitle(order: OrderTitleSource): string {
+  if (order.product) return order.product.title;
+
+  const [first, ...rest] = order.items;
+  if (!first) return "your order";
+  if (rest.length === 0) return first.titleSnapshot;
+
+  return `${first.titleSnapshot} and ${String(rest.length)} more`;
+}
 
 async function loadOrderFor(
   orderId: string,
@@ -118,6 +172,15 @@ export async function setOrderAddress(
 ): Promise<Order> {
   const order = await loadOrderFor(orderId, winnerUserId, "winner");
 
+  // An unpaid cart hold is not an order anyone can ship. Called out separately
+  // so the message says what to do rather than naming an internal state.
+  if (order.status === "PENDING_PAYMENT") {
+    throw new OrderError(
+      "WRONG_STATUS",
+      "This order has not been paid for yet. Finish checkout first.",
+    );
+  }
+
   if (order.status !== "AWAITING_ADDRESS" && order.status !== "AWAITING_SHIPMENT") {
     throw new OrderError(
       "WRONG_STATUS",
@@ -140,7 +203,7 @@ export async function setOrderAddress(
     const updated = await tx.order.update({
       where: { id: orderId },
       data: { addressId, status: "AWAITING_SHIPMENT" },
-      include: { product: { select: { title: true } } },
+      include: ORDER_TITLE_SELECT,
     });
 
     await queueNotification(tx, {
@@ -148,7 +211,7 @@ export async function setOrderAddress(
       recipientUserId: updated.sellerId,
       entityType: "Order",
       entityId: orderId,
-      payload: { productTitle: updated.product.title, orderId },
+      payload: { productTitle: orderTitle(updated), orderId },
     });
 
     return updated;
@@ -323,6 +386,15 @@ export async function openDispute(
     throw new OrderError(
       "WRONG_STATUS",
       `Order is already ${order.status}; disputes must be raised before settlement`,
+    );
+  }
+
+  // Nothing to dispute before any money has moved, and a dispute on a hold
+  // would survive the hold being cancelled.
+  if (order.status === "PENDING_PAYMENT" || order.status === "CANCELLED") {
+    throw new OrderError(
+      "WRONG_STATUS",
+      `Order is ${order.status}; there is no payment to dispute`,
     );
   }
 

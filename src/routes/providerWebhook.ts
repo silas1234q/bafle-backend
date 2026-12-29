@@ -6,7 +6,8 @@ import { paymentProvider } from "../payments/index.js";
 import { payerDestinationFromWebhook } from "../payments/moolre.js";
 import {
   recordRefundDestination,
-  settleTicketPayment,
+  settlePayment,
+  type PaymentSettlement,
 } from "../services/payments.js";
 import { markPayoutFailed, markPayoutPaid } from "../services/payouts.js";
 import { settleRefund } from "../services/refunds.js";
@@ -32,6 +33,36 @@ interface RefundPayload {
     reference?: unknown;
     id?: unknown;
   };
+}
+
+/**
+ * What to record about a settlement, for the WebhookEvent row and the log.
+ *
+ * One shape for both kinds, because this is diagnostic output and the first
+ * question when a payment goes missing is "which path did it take".
+ */
+function settlementDetail(settled: PaymentSettlement): Record<string, unknown> {
+  if (settled.ticket) {
+    return {
+      kind: settled.kind,
+      outcome: settled.ticket.outcome,
+      soldOut: settled.ticket.raffleSoldOut,
+      drawId: settled.ticket.drawId,
+    };
+  }
+
+  if (settled.cart) {
+    return {
+      kind: settled.kind,
+      outcome: settled.cart.outcome,
+      orders: settled.cart.orderIds.length,
+    };
+  }
+
+  // A reference we never issued. Recorded rather than thrown: that is exactly
+  // what a stale or hostile callback looks like, and a 500 here would make the
+  // provider retry it forever.
+  return { kind: settled.kind, outcome: "unknown_payment" };
 }
 
 /** Reads whichever reference field the provider actually populated. */
@@ -105,15 +136,11 @@ providerWebhookRouter.post(
             throw new Error("charge.success payload has no reference");
           }
 
-          // Re-queries the provider rather than trusting these bytes, then
-          // draws if that was the last ticket. Shared with the buyer's return
-          // page so the two paths cannot drift apart.
-          const result = await settleTicketPayment(reference);
-          detail = {
-            outcome: result.outcome,
-            soldOut: result.raffleSoldOut,
-            drawId: result.drawId,
-          };
+          // Re-queries the provider rather than trusting these bytes, and
+          // picks the ticket or cart path from the payment row. Shared with
+          // the buyer's return page so the two cannot drift apart.
+          const result = await settlePayment(reference);
+          detail = settlementDetail(result);
           break;
         }
 
@@ -133,11 +160,9 @@ providerWebhookRouter.post(
             ? await recordRefundDestination(reference, destination)
             : false;
 
-          const settled = await settleTicketPayment(reference);
+          const settled = await settlePayment(reference);
           detail = {
-            outcome: settled.outcome,
-            soldOut: settled.raffleSoldOut,
-            drawId: settled.drawId,
+            ...settlementDetail(settled),
             // Surfaced so a refund that will need a human is visible in the
             // response and the request log, not only once a raffle expires.
             refundDestination: destination
@@ -157,8 +182,11 @@ providerWebhookRouter.post(
           // Re-queried rather than trusted, exactly as the success path is: a
           // callback claiming failure must not be able to abandon a payment
           // that actually went through.
-          const settled = await settleTicketPayment(reference);
-          detail = { outcome: settled.outcome, reason: firstString(data?.reason) };
+          const settled = await settlePayment(reference);
+          detail = {
+            ...settlementDetail(settled),
+            reason: firstString(data?.reason),
+          };
           break;
         }
 

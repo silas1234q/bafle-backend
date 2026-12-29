@@ -14,6 +14,7 @@ import {
 import { NOTIFICATION_TYPES } from "../notifications/templates.js";
 import { postLedgerTransaction, type LedgerLeg } from "./ledger.js";
 import { queueNotification } from "./notifications.js";
+import { ORDER_TITLE_SELECT, orderTitle } from "./orders.js";
 import type { PayoutStatus } from "../generated/prisma/client.js";
 
 /**
@@ -70,6 +71,8 @@ export async function releaseEscrow(
       status: true,
       sellerId: true,
       raffleId: true,
+      subtotalMinor: true,
+      platformFeeBps: true,
       autoReleaseAt: true,
       grossAmount: true,
       platformFee: true,
@@ -107,20 +110,48 @@ export async function releaseEscrow(
     );
   }
 
-  // What is actually in escrow for this raffle, taken from the payments that
-  // succeeded rather than from ticketPrice x totalTickets. If a refund or a
-  // partial sale happened, the arithmetic has to follow the real money.
-  const escrow = await prisma.payment.aggregate({
-    where: { raffleId: order.raffleId, status: "SUCCESS" },
-    _sum: { amount: true },
-  });
+  // Where this order's escrow comes from depends on which kind it is, and the
+  // two cannot share a source:
+  //
+  //   RAFFLE — many ticket payments against one raffle, one order. Summed from
+  //            the payments that actually succeeded rather than from
+  //            ticketPrice x totalTickets, so a refund or a partial sale is
+  //            followed by the arithmetic.
+  //   DIRECT — one cart payment funding several orders, one per seller. The
+  //            payment total is NOT this order's escrow; its own
+  //            subtotalMinor is, fixed at reservation from the item lines.
+  //            Summing the payment here would pay every seller in the cart
+  //            the whole cart.
+  //
+  // The DB constraint Order_kind_wellformed is what makes this branch total:
+  // an order either has a raffle and a product, or a payment and a subtotal.
+  let grossAmount: number;
+  let feeBps: number;
 
-  const grossAmount = escrow._sum.amount ?? 0;
-  if (grossAmount <= 0) {
-    throw new PayoutError("NO_ESCROW", "No successful payments found for this raffle");
+  if (order.raffleId !== null) {
+    const escrow = await prisma.payment.aggregate({
+      where: { raffleId: order.raffleId, status: "SUCCESS" },
+      _sum: { amount: true },
+    });
+    grossAmount = escrow._sum.amount ?? 0;
+    feeBps = order.raffle?.platformFeeBps ?? 0;
+  } else {
+    grossAmount = order.subtotalMinor ?? 0;
+    // Snapshotted on the order at checkout, so changing PLATFORM_FEE_BPS never
+    // re-prices a sale already made.
+    feeBps = order.platformFeeBps;
   }
 
-  const platformFee = applyBasisPoints(grossAmount, order.raffle.platformFeeBps);
+  if (grossAmount <= 0) {
+    throw new PayoutError(
+      "NO_ESCROW",
+      order.raffleId !== null
+        ? "No successful payments found for this raffle"
+        : "This order has no subtotal to release",
+    );
+  }
+
+  const platformFee = applyBasisPoints(grossAmount, feeBps);
   const netAmount = grossAmount - platformFee;
 
   const payoutReference = newReference("pay");
@@ -174,10 +205,15 @@ export async function releaseEscrow(
         },
       });
 
-      await tx.raffle.update({
-        where: { id: order.raffleId },
-        data: { status: "COMPLETED" },
-      });
+      // Only a raffle order has a raffle to finish. A direct order's own
+      // CONFIRMED status above is the whole of "this sale is done" — there is
+      // no second row tracking it.
+      if (order.raffleId !== null) {
+        await tx.raffle.update({
+          where: { id: order.raffleId },
+          data: { status: "COMPLETED" },
+        });
+      }
 
       const payout = await tx.payout.create({
         data: {
@@ -461,7 +497,7 @@ export async function markPayoutPaid(
     // is worse than no audit row.
     const paidOrder = await tx.order.findUnique({
       where: { id: payout.orderId },
-      select: { product: { select: { title: true } } },
+      select: ORDER_TITLE_SELECT,
     });
 
     await queueNotification(tx, {
@@ -470,7 +506,7 @@ export async function markPayoutPaid(
       entityType: "Payout",
       entityId: payoutId,
       payload: {
-        productTitle: paidOrder?.product.title,
+        ...(paidOrder ? { productTitle: orderTitle(paidOrder) } : {}),
         orderId: payout.orderId,
         amountMinor: payout.amount,
       },

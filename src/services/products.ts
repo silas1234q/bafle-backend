@@ -2,6 +2,7 @@ import { isOwnCloudinaryUrl } from "../images/cloudinary.js";
 import { prisma } from "../lib/prisma.js";
 import { JOB_TYPES } from "../jobs/handlers.js";
 import { enqueueJob } from "../jobs/queue.js";
+import { releaseExpiredCartHolds, SETTLED_ORDER_STATES } from "./cart.js";
 import { releaseExpiredReservations } from "./tickets.js";
 import type { Prisma, ProductCondition } from "../generated/prisma/client.js";
 
@@ -39,7 +40,11 @@ export class ProductMutationError extends Error {
     | "TICKETS_SOLD"
     | "SALE_IN_PROGRESS"
     | "CHECKOUT_IN_PROGRESS"
-    | "BREAKS_PRICING_FLOOR";
+    | "BREAKS_PRICING_FLOOR"
+    | "STOCK_BELOW_SOLD"
+    | "STOCK_IS_DERIVED"
+    | "HAS_SALES_WITHOUT_VARIANTS"
+    | "VARIANT_IN_USE";
 
   constructor(code: ProductMutationError["code"], message: string) {
     super(message);
@@ -83,8 +88,104 @@ export interface EditableProduct {
   category?: string;
   condition?: ProductCondition;
   retailValue?: number;
+  /** Pesewas. What the item sells for outright. */
+  price?: number;
+  /**
+   * Units offered, total. Cannot go below what has already been sold, and is
+   * refused outright once the listing has variants — the parent's stock is
+   * then their sum, written by `setProductVariants`.
+   */
+  stock?: number;
   /** Replaces the whole set when present; position follows array order. */
   images?: Array<{ url: string; alt?: string | null }>;
+  /** Axis labels, in render order. Replaces the whole set when present. */
+  optionNames?: string[];
+  /**
+   * Replaces the whole variant set when present, matched on `optionValues`
+   * rather than on id — the seller's form has no ids, and matching on values
+   * is what lets a combination that has already sold keep its row and its
+   * `stockSold`.
+   */
+  variants?: Array<{
+    optionValues: string[];
+    priceMinor?: number | null;
+    stock: number;
+  }>;
+}
+
+/**
+ * Reconciles a listing's variants against what the seller submitted, and
+ * writes the parent's stock as their sum.
+ *
+ * Matched on `optionValues`, not on id: the form sends combinations, not
+ * rows. A combination that is in both is updated in place so its id and its
+ * sales history survive; one that is gone is deleted only if nobody has
+ * bought it, and refused otherwise — `OrderItem_variantId_fkey` is RESTRICT
+ * and would turn that into a 500.
+ *
+ * Returns the new total so the caller can put it on the parent in the same
+ * transaction. It must be the same transaction: `ProductVariant_rollup` is
+ * deferred to COMMIT and judges the parent and its variants together.
+ */
+async function setProductVariants(
+  tx: Tx,
+  productId: string,
+  variants: NonNullable<EditableProduct["variants"]>,
+): Promise<number> {
+  const existing = await tx.productVariant.findMany({
+    where: { productId },
+    select: { id: true, optionValues: true, stockSold: true },
+  });
+
+  const keyOf = (values: string[]) => values.join("\u0000");
+  const byKey = new Map(existing.map((row) => [keyOf(row.optionValues), row]));
+  const wanted = new Set(variants.map((variant) => keyOf(variant.optionValues)));
+
+  for (const row of existing) {
+    if (wanted.has(keyOf(row.optionValues))) continue;
+
+    if (row.stockSold > 0) {
+      throw new ProductMutationError(
+        "VARIANT_IN_USE",
+        `Somebody has already bought "${row.optionValues.join(" / ")}", so it cannot be removed. Set its stock to 0 to take it off sale.`,
+      );
+    }
+    await tx.productVariant.delete({ where: { id: row.id } });
+  }
+
+  for (const [index, variant] of variants.entries()) {
+    const current = byKey.get(keyOf(variant.optionValues));
+
+    if (current) {
+      if (variant.stock < current.stockSold) {
+        throw new ProductMutationError(
+          "STOCK_BELOW_SOLD",
+          `You have already sold ${String(current.stockSold)} of "${variant.optionValues.join(" / ")}", so its stock cannot go below that.`,
+        );
+      }
+      await tx.productVariant.update({
+        where: { id: current.id },
+        data: {
+          position: index,
+          priceMinor: variant.priceMinor ?? null,
+          stock: variant.stock,
+        },
+      });
+      continue;
+    }
+
+    await tx.productVariant.create({
+      data: {
+        productId,
+        optionValues: variant.optionValues,
+        position: index,
+        priceMinor: variant.priceMinor ?? null,
+        stock: variant.stock,
+      },
+    });
+  }
+
+  return variants.reduce((sum, variant) => sum + variant.stock, 0);
 }
 
 /**
@@ -112,16 +213,35 @@ async function assertNoCheckoutInFlight(
   tx: Tx,
   productId: string,
 ): Promise<void> {
+  // Both kinds of lapsed hold, because both kinds of checkout exist and a
+  // listing can have had either. Scoped to this product and run inside the
+  // caller's transaction.
   await releaseExpiredReservations({ productId }, tx);
+  await releaseExpiredCartHolds({ productId }, tx);
 
-  const pending = await tx.payment.count({
+  const pendingTicketCheckout = await tx.payment.count({
     where: { raffle: { productId }, status: "PENDING" },
   });
 
-  if (pending > 0) {
+  if (pendingTicketCheckout > 0) {
     throw new ProductMutationError(
       "CHECKOUT_IN_PROGRESS",
       "Someone is part-way through paying for a ticket. Try again in a few minutes.",
+    );
+  }
+
+  // A cart hold is counted on the ORDER rather than the payment, because one
+  // cart payment spans several listings: a PENDING payment is not evidence
+  // that *this* listing is in somebody's checkout. The lapsed ones were just
+  // cancelled above, so anything left here is live.
+  const heldInCart = await tx.order.count({
+    where: { status: "PENDING_PAYMENT", items: { some: { productId } } },
+  });
+
+  if (heldInCart > 0) {
+    throw new ProductMutationError(
+      "CHECKOUT_IN_PROGRESS",
+      "Someone is part-way through buying this item. Try again in a few minutes.",
     );
   }
 }
@@ -149,6 +269,17 @@ async function assertEditable(tx: Tx, productId: string): Promise<void> {
     );
   }
 
+  // Deliberately NOT symmetrical: a completed DIRECT sale does not freeze
+  // editing, where a paid ticket freezes it for good.
+  //
+  // The freeze exists because the listing is the record of what buyers paid
+  // for, and for a raffle that is true — a ticket holder's entry reads through
+  // the live product row. A direct sale snapshots the title and the unit price
+  // onto its OrderItem at checkout, so the order already is its own record and
+  // the listing has nothing left to protect. A seller who sold one of five
+  // units can fix a typo, which under the raffle rule they never could.
+  //
+  // What still blocks is a checkout in flight, below.
   await assertNoCheckoutInFlight(tx, productId);
 }
 
@@ -175,6 +306,27 @@ async function assertWithdrawable(tx: Tx, productId: string): Promise<void> {
       `${outstanding} ticket${outstanding === 1 ? " has" : "s have"} been paid for ` +
         `and this sale is not finished. You can remove the listing once the winner ` +
         `has confirmed delivery, or once every ticket has been refunded.`,
+    );
+  }
+
+  // The direct-sale half of the same question: is anybody still owed a
+  // delivery or a refund for this item? A CONFIRMED order has been delivered
+  // and paid out, a REFUNDED or CANCELLED one owes nothing, and everything in
+  // between is an obligation the seller cannot withdraw out of.
+  const unsettled = await tx.order.count({
+    where: {
+      status: { notIn: [...SETTLED_ORDER_STATES] },
+      items: { some: { productId } },
+    },
+  });
+
+  if (unsettled > 0) {
+    throw new ProductMutationError(
+      "SALE_IN_PROGRESS",
+      `${unsettled} order${unsettled === 1 ? "" : "s"} for this item ${
+        unsettled === 1 ? "is" : "are"
+      } not finished. You can remove the listing once ` +
+        `${unsettled === 1 ? "the buyer has" : "buyers have"} confirmed delivery.`,
     );
   }
 
@@ -239,9 +391,55 @@ export async function updateProduct(
   if (input.category !== undefined) data.category = input.category;
   if (input.condition !== undefined) data.condition = input.condition;
   if (input.retailValue !== undefined) data.retailValue = input.retailValue;
+  if (input.price !== undefined) data.price = input.price;
+  if (input.stock !== undefined) data.stock = input.stock;
+  if (input.optionNames !== undefined) data.optionNames = input.optionNames;
 
   await prisma.$transaction(async (tx) => {
     await assertEditable(tx, productId);
+
+    const current = await tx.product.findUniqueOrThrow({
+      where: { id: productId },
+      select: { stockSold: true, _count: { select: { variants: true } } },
+    });
+    const hasVariants = current._count.variants > 0;
+
+    // Once a listing has variants its stock is their sum, maintained by
+    // setProductVariants below. Accepting a figure here would desync it and
+    // surface as a 500 from ProductVariant_rollup at COMMIT.
+    if (input.stock !== undefined && (hasVariants || (input.variants?.length ?? 0) > 0)) {
+      throw new ProductMutationError(
+        "STOCK_IS_DERIVED",
+        "This listing's stock is the total of its options. Set the stock on each option instead.",
+      );
+    }
+
+    // Checked inside the transaction, after assertEditable has swept the
+    // lapsed holds: stock has to cover what is already sold, or the
+    // Product_stockSold_in_range CHECK would reject the write as a 500 rather
+    // than a message the seller can act on.
+    if (input.stock !== undefined && input.stock < current.stockSold) {
+      throw new ProductMutationError(
+        "STOCK_BELOW_SOLD",
+        `You have already sold ${String(current.stockSold)} of these, so stock cannot be set below that.`,
+      );
+    }
+
+    if (input.variants !== undefined) {
+      // The sharp edge. Product.stockSold would be 3 while the variants sum
+      // to 0, and the rollup trigger would refuse the COMMIT. There is no
+      // honest repair: nobody knows which combination those three buyers got,
+      // and seeding the first variant with the count would be a guess written
+      // into the sales record.
+      if (!hasVariants && current.stockSold > 0) {
+        throw new ProductMutationError(
+          "HAS_SALES_WITHOUT_VARIANTS",
+          "This listing has already sold, so options cannot be added to it now. List the item again with its options instead.",
+        );
+      }
+
+      data.stock = await setProductVariants(tx, productId, input.variants);
+    }
 
     if (input.images) {
       // Replace rather than merge: the form sends the gallery it wants, and

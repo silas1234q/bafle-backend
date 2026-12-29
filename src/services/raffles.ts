@@ -90,7 +90,7 @@ export async function createRaffle(input: CreateRaffleInput): Promise<Raffle> {
 
   const product = await prisma.product.findUnique({
     where: { id: input.productId },
-    select: { id: true, sellerId: true, status: true, retailValue: true },
+    select: { id: true, sellerId: true, status: true, kind: true, retailValue: true },
   });
 
   if (!product) {
@@ -98,6 +98,16 @@ export async function createRaffle(input: CreateRaffleInput): Promise<Raffle> {
   }
   if (product.sellerId !== input.sellerId) {
     throw new RaffleValidationError("You do not own this product", "productId");
+  }
+  // Direct sale and raffle are exclusive, chosen when the listing is
+  // created. Without this a seller could open a raffle on an item that is
+  // simultaneously on the shelf, and a buyer could take the last unit out
+  // from under a draw that had already sold tickets.
+  if (product.kind !== "RAFFLE") {
+    throw new RaffleValidationError(
+      "This listing is for direct sale. Create a raffle listing instead.",
+      "productId",
+    );
   }
   if (product.status !== "ACTIVE") {
     throw new RaffleValidationError(

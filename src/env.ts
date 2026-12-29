@@ -51,6 +51,17 @@ if (process.env.SMTP_PORT && !Number.isInteger(Number(process.env.SMTP_PORT))) {
   throw new Error(`SMTP_PORT must be an integer, got "${process.env.SMTP_PORT}"`);
 }
 
+// Validated here rather than at the point of use, because it is written onto
+// every Order at creation and a bad value would be baked into a sale's
+// accounting before anything noticed.
+const rawFeeBps = process.env.PLATFORM_FEE_BPS ?? "0";
+const PLATFORM_FEE_BPS = Number(rawFeeBps);
+if (!Number.isInteger(PLATFORM_FEE_BPS) || PLATFORM_FEE_BPS < 0 || PLATFORM_FEE_BPS > 10_000) {
+  throw new Error(
+    `PLATFORM_FEE_BPS must be an integer between 0 and 10000 (basis points), got "${rawFeeBps}"`,
+  );
+}
+
 const rawProvider = process.env.PAYMENT_PROVIDER ?? "paystack";
 if (!PAYMENT_PROVIDERS.includes(rawProvider as PaymentProviderName)) {
   throw new Error(
@@ -72,6 +83,11 @@ export const env = {
   CLERK_PUBLISHABLE_KEY: required("CLERK_PUBLISHABLE_KEY"),
   CLERK_SECRET_KEY: required("CLERK_SECRET_KEY"),
   CLERK_WEBHOOK_SIGNING_SECRET: required("CLERK_WEBHOOK_SIGNING_SECRET"),
+
+  // Platform cut on a direct sale, in basis points. Snapshotted onto each
+  // Order at creation, so changing it never re-prices a sale already made.
+  // A raffle uses Raffle.platformFeeBps instead.
+  PLATFORM_FEE_BPS,
 
   PAYMENT_PROVIDER,
   PAYSTACK_SECRET_KEY,

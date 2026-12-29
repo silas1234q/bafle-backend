@@ -189,7 +189,9 @@ try {
       title: `Notify ${tag}`,
       slug: `notify-${tag}`,
       description: "Notification suite product.",
-      category: "tech",
+      category: "other",
+      // Raffled below, and createRaffle refuses a DIRECT listing.
+      kind: "RAFFLE",
       retailValue: 2000,
       status: "ACTIVE",
     },

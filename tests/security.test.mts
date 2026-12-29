@@ -141,12 +141,16 @@ try {
       title: `Security probe ${tag}`,
       slug: `sec-${tag}`,
       description: "A product used to probe for data leaks.",
-      category: "tech",
+      category: "other",
       retailValue: 5000,
+      // Priced and in stock, so it appears in the public catalogue at all —
+      // GET /products filters out listings with no price.
+      price: 5000,
+      stock: 2,
       status: "ACTIVE",
       moderationNotes: "INTERNAL ONLY - should never be public",
     },
-    select: { id: true },
+    select: { id: true, slug: true },
   });
   made.products.push(product.id);
 
@@ -154,6 +158,10 @@ try {
     ["GET /users", `${api}/users`],
     ["GET /products", `${api}/products`],
     [`GET /products/:id`, `${api}/products/${product.id}`],
+    // The public shop URL resolves by slug as well as by id, so both forms
+    // need the same projection — a leak through one of two lookups is still a
+    // leak.
+    [`GET /products/:slug`, `${api}/products/${product.slug}`],
     ["GET /raffles", `${api}/raffles`],
   ] as const;
 
@@ -177,6 +185,14 @@ try {
     "seller email nowhere in the product payload",
   );
 
+  // Public on purpose: the shop's filter needs it as much as the seller's
+  // form does, and it is a static list with nothing about anybody in it.
+  const categories = await fetch(`${api}/products/categories`);
+  check(
+    categories.status === 200,
+    `GET /products/categories is public -> ${String(categories.status)}`,
+  );
+
   console.log("\n5. Authentication is required where it should be");
   const protectedRoutes = [
     ["GET /me", `${api}/me`, "GET"],
@@ -185,6 +201,10 @@ try {
     ["GET /addresses", `${api}/addresses`, "GET"],
     ["POST /products", `${api}/products`, "POST"],
     ["POST /raffles", `${api}/raffles`, "POST"],
+    // Checkout holds stock and calls the payment provider. An anonymous
+    // caller reaching it could take a listing off the shelf for fifteen
+    // minutes at a time, for free, as many times as they liked.
+    ["POST /checkout", `${api}/checkout`, "POST"],
     // Editing and withdrawing someone's listing. Ownership is checked in the
     // route, which no suite can reach without a Clerk session; what is
     // verifiable here is that an anonymous caller never gets that far.
@@ -196,6 +216,10 @@ try {
     ["GET /sellers/payouts", `${api}/sellers/payouts`, "GET"],
     ["GET /sellers/banks", `${api}/sellers/banks?kind=mobile_money`, "GET"],
     ["PUT /sellers/payouts", `${api}/sellers/payouts`, "PUT"],
+    // Every figure a seller's dashboard shows: lifetime earnings, money in
+    // escrow, payouts in flight. Scoped to the session by construction —
+    // there is no id in the path — so the session is the whole guard.
+    ["GET /sellers/stats", `${api}/sellers/stats`, "GET"],
   ] as const;
 
   for (const [label, url, method] of protectedRoutes) {

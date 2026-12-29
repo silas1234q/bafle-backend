@@ -12,6 +12,7 @@ import { cloudinaryConfigured } from "./images/cloudinary.js";
 import { emailProviderStatus } from "./notifications/index.js";
 import { paymentProviderStatus } from "./payments/index.js";
 import { addressesRouter } from "./routes/addresses.js";
+import { checkoutRouter } from "./routes/checkout.js";
 import { clerkWebhookRouter } from "./routes/clerkWebhook.js";
 import { internalJobsRouter } from "./routes/internalJobs.js";
 import { ordersRouter } from "./routes/orders.js";
@@ -117,6 +118,7 @@ app.use(globalLimiter);
 
 app.use("/me", meRouter);
 app.use("/addresses", addressesRouter);
+app.use("/checkout", checkoutRouter);
 app.use("/orders", ordersRouter);
 app.use("/payments", paymentsRouter);
 app.use("/products", productsRouter);

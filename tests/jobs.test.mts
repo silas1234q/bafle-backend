@@ -273,7 +273,9 @@ try {
       title: `Job test ${tag}`,
       slug: `job-test-${tag}`,
       description: "Queue end-to-end product.",
-      category: "tech",
+      category: "other",
+      // Raffled below, and createRaffle refuses a DIRECT listing.
+      kind: "RAFFLE",
       retailValue: 4000,
       status: "ACTIVE",
     },

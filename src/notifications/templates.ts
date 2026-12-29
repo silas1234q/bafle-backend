@@ -17,6 +17,10 @@ export const NOTIFICATION_TYPES = {
   RAFFLE_WON: "raffle.won",
   RAFFLE_DRAWN_SELLER: "raffle.drawn.seller",
   RAFFLE_REFUNDED: "raffle.refunded",
+  /** Direct sale, to the buyer: their payment went through. */
+  ORDER_PLACED: "order.placed",
+  /** Direct sale, to the seller: they have sold something. */
+  ORDER_SOLD: "order.sold",
   ORDER_AWAITING_SHIPMENT: "order.awaiting_shipment",
   PAYOUT_PAID: "payout.paid",
 } as const;
@@ -41,6 +45,8 @@ export interface NotificationPayload {
   appUrl?: string;
   /** Pre-formatted for the reader's benefit; captured at queue time. */
   drawAt?: string;
+  /** Direct sale: how many items are on this order, for the summary line. */
+  itemCount?: number;
 }
 
 function escapeHtml(value: string): string {
@@ -146,12 +152,55 @@ export const RENDERERS: Record<NotificationType, Renderer> = {
     };
   },
 
+  [NOTIFICATION_TYPES.ORDER_PLACED]: (payload) => {
+    const heading = `Your order is confirmed`;
+    const cta = {
+      label: "Add your delivery address",
+      url: link(payload, `/orders/${payload.orderId ?? ""}`),
+    };
+    const what =
+      payload.itemCount && payload.itemCount > 1
+        ? `${String(payload.itemCount)} items`
+        : item(payload);
+    const lines = [
+      `We have your payment for ${what}.`,
+      "Add your delivery address so the seller can ship it. Nothing moves until you do.",
+      // Said to the buyer up front because it is the only protection they
+      // have, and a code demanded at the door with no warning gets handed over
+      // before the box is open.
+      "When the courier arrives, generate a delivery code and read it to them. The seller is only paid once that code is used, so do not share it before you have the item in your hands.",
+    ];
+    return {
+      subject: `Order confirmed: ${what}`,
+      text: plain(heading, lines, cta),
+      html: layout(heading, lines.map(escapeHtml), cta),
+    };
+  },
+
+  [NOTIFICATION_TYPES.ORDER_SOLD]: (payload) => {
+    const heading = `You sold ${item(payload)}`;
+    const cta = { label: "View the order", url: link(payload, `/orders/${payload.orderId ?? ""}`) };
+    const amount =
+      payload.amountMinor !== undefined ? formatGhs(payload.amountMinor) : "The payment";
+    const lines = [
+      `${amount} has been paid and is held in escrow until the buyer confirms delivery.`,
+      "You will get another email the moment they add a delivery address.",
+    ];
+    return {
+      subject: `Sold: ${item(payload)}`,
+      text: plain(heading, lines, cta),
+      html: layout(heading, lines.map(escapeHtml), cta),
+    };
+  },
+
   [NOTIFICATION_TYPES.ORDER_AWAITING_SHIPMENT]: (payload) => {
     const heading = `Ship ${item(payload)}`;
     const cta = { label: "Mark it shipped", url: link(payload, `/orders/${payload.orderId ?? ""}`) };
+    // "buyer", not "winner": this template is shared by a direct sale and a
+    // raffle win, and the raffle is no longer the common case.
     const lines = [
-      "The winner has added their delivery address, so you can send the item now.",
-      "Mark it shipped with the courier and tracking number. At handover, ask the winner for their delivery code and enter it — that releases your payment.",
+      "The buyer has added their delivery address, so you can send the item now.",
+      "Mark it shipped with the courier and tracking number. At handover, ask the buyer for their delivery code and enter it — that releases your payment.",
     ];
     return {
       subject: `Action needed: ship ${item(payload)}`,
